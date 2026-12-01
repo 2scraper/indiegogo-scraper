@@ -88,6 +88,18 @@ def _mask_credentials(text: str) -> str:
     return _KEY_IN_QUERY_RE.sub(r"\1=***", masked)
 
 
+def _browser_gone(exc) -> bool:
+    """True when `exc` means the browser is gone, not that a page is busy.
+
+    Measured 2026-11-27 by killing Chrome under a live chromedriver:
+    `InvalidSessionIdException`, "invalid session id", from every call
+    after. Swallowed like any other WebDriverException it read as a page
+    with nothing on it until the readiness wait ran out.
+    """
+    return (type(exc).__name__ == "InvalidSessionIdException"
+            or "invalid session id" in str(exc))
+
+
 @dataclass
 class PageOutcome:
     page_num: int
@@ -152,6 +164,8 @@ def _count(driver, selector: str) -> int:
         return int(driver.execute_script(
             "return document.querySelectorAll(arguments[0]).length;", selector))
     except (WebDriverException, JavascriptException) as e:
+        if _browser_gone(e):
+            raise
         logger.debug("count(%s) failed: %s", selector, e)
         return 0
 
@@ -165,6 +179,8 @@ def _wait_ready(driver, mode: str) -> str:
     try:
         return driver.page_source or ""
     except WebDriverException as e:
+        if _browser_gone(e):
+            raise
         logger.debug("page_source failed: %s", e)
         return ""
 
@@ -426,50 +442,65 @@ def scrape(args) -> int:
             driver = None
             driver = _open_driver(args, pool)
 
-        for attempt in range(1, attempts + 1):
-            try:
-                driver.get(args.url)
-            except (TimeoutException, WebDriverException) as e:
-                marker = _proxy_failure(e)
-                state = "load_failed"
-                logger.warning("Navigation failed (attempt %d/%d): %s",
-                               attempt, attempts, _mask_credentials(str(e)))
-                if marker and pool:
-                    try:
-                        _rotate(f"proxy failure: {marker}")
-                    except ProxyError as pe:
-                        raise RemoteAPIError(str(pe)) from None
+        try:
+            for attempt in range(1, attempts + 1):
+                try:
+                    driver.get(args.url)
+                except (TimeoutException, WebDriverException) as e:
+                    if _browser_gone(e):
+                        raise  # retrying through a closed browser cannot help
+                    marker = _proxy_failure(e)
+                    state = "load_failed"
+                    logger.warning("Navigation failed (attempt %d/%d): %s",
+                                   attempt, attempts, _mask_credentials(str(e)))
+                    if marker and pool:
+                        try:
+                            _rotate(f"proxy failure: {marker}")
+                        except ProxyError as pe:
+                            raise RemoteAPIError(str(pe)) from None
+                        continue
+                    if attempt < attempts:
+                        time.sleep(args.retry_delay)
                     continue
+                html = _wait_ready(driver, args.mode)
+                # Selenium has no response object, so neither the status nor the
+                # `cf-mitigated` header is available here — the body markers are
+                # the only signal this engine gets. That asymmetry is why
+                # product_parser's marker set has to stand on its own.
+                state = page_flow.classify(html, url=driver.current_url,
+                                           mode=args.mode)
+                logger.info("Page 1 (%s): state=%s, %d bytes", args.mode, state,
+                            len(html))
+                if state == "content":
+                    break
+                if page_flow.should_solve(state):
+                    if handle_captcha_if_present(driver, args, budget=budget):
+                        html = _wait_ready(driver, args.mode)
+                        state = page_flow.classify(html, url=driver.current_url,
+                                                   mode=args.mode)
+                        if state == "content":
+                            break
+                if not page_flow.should_retry(state):
+                    break
                 if attempt < attempts:
+                    if pool:
+                        try:
+                            _rotate(f"page 1 came back as {state}")
+                        except ProxyError as pe:
+                            logger.warning("Could not rotate: %s", pe)
                     time.sleep(args.retry_delay)
-                continue
-            html = _wait_ready(driver, args.mode)
-            # Selenium has no response object, so neither the status nor the
-            # `cf-mitigated` header is available here — the body markers are
-            # the only signal this engine gets. That asymmetry is why
-            # product_parser's marker set has to stand on its own.
-            state = page_flow.classify(html, url=driver.current_url,
-                                       mode=args.mode)
-            logger.info("Page 1 (%s): state=%s, %d bytes", args.mode, state,
-                        len(html))
-            if state == "content":
-                break
-            if page_flow.should_solve(state):
-                if handle_captcha_if_present(driver, args, budget=budget):
-                    html = _wait_ready(driver, args.mode)
-                    state = page_flow.classify(html, url=driver.current_url,
-                                               mode=args.mode)
-                    if state == "content":
-                        break
-            if not page_flow.should_retry(state):
-                break
-            if attempt < attempts:
-                if pool:
-                    try:
-                        _rotate(f"page 1 came back as {state}")
-                    except ProxyError as pe:
-                        logger.warning("Could not rotate: %s", pe)
-                time.sleep(args.retry_delay)
+        except WebDriverException as e:
+            # The browser closed under page 1. That used to escape as a
+            # traceback (exit 1); nothing was read from the site, so it is a
+            # fetch failure (exit 5), not a block and not an empty result.
+            # Pages 2+ are in-page API calls, where the same error already
+            # ends the walk as a failed page (exit 6).
+            if not _browser_gone(e):
+                raise
+            logger.error("Page 1: the browser closed under the fetch (%s: %s).",
+                         type(e).__name__,
+                         _mask_credentials(str(e)).splitlines()[0][:200])
+            state = "browser_closed"
 
         try:
             final_url = driver.current_url

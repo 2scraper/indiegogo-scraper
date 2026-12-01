@@ -192,6 +192,23 @@ def _mask_credentials(text: str) -> str:
     return _KEY_IN_QUERY_RE.sub(r"\1=***", masked)
 
 
+# What Playwright raises once the browser itself is gone: a remote Scraping
+# Browser that closed the session, or a local Chromium that died. Measured
+# 2026-11-27 by killing a local Chromium mid-run: `TargetClosedError`,
+# "Target page, context or browser has been closed", out of whichever page
+# call came next (wait_for_timeout, content, goto, evaluate). Over CDP
+# page.is_closed() and browser.is_connected() still reported a live browser,
+# so the exception is the only sign. A page that is merely navigating raises
+# something else and stays a quiet retry.
+_BROWSER_GONE_RE = re.compile(r"Target page, context or browser has been closed")
+
+
+def _browser_gone(exc) -> bool:
+    """True when `exc` means the browser is gone, not that a page is busy."""
+    return (type(exc).__name__ == "TargetClosedError"
+            or bool(_BROWSER_GONE_RE.search(str(exc))))
+
+
 def _content_when_settled(page, attempts: int = 4, pause_ms: int = 700):
     for attempt in range(1, attempts + 1):
         try:
@@ -659,6 +676,8 @@ def _open_first_page(session, args, pool):
         try:
             resp = _goto(page, url, args)
         except (PWTimeout, PWError) as e:
+            if _browser_gone(e):
+                raise  # retrying through a closed browser cannot help
             marker = _proxy_failure(e)
             if marker and pool:
                 # A dead proxy is not a timeout: it wants a DIFFERENT exit,
@@ -893,7 +912,20 @@ def scrape(args) -> int:
         session = _BrowserSession(pw, args, pool,
                                   remote=bool(args.cdp_endpoint)).open()
         try:
-            page, html, state = _open_first_page(session, args, pool)
+            try:
+                page, html, state = _open_first_page(session, args, pool)
+            except PWError as e:
+                # The browser closed under page 1. That used to escape as a
+                # traceback (exit 1); nothing was read from the site, so it
+                # is a fetch failure (exit 5), not a block and not an empty
+                # result. Pages 2+ are in-page API calls, where the same
+                # error already ends the walk as a failed page (exit 6).
+                if not _browser_gone(e):
+                    raise
+                logger.error("Page 1: the browser closed under the fetch "
+                             "(%s: %s).", type(e).__name__,
+                             _mask_credentials(str(e)).splitlines()[0][:200])
+                page, html, state = None, None, "browser_closed"
             if page is not None:
                 final_url = page.url
 

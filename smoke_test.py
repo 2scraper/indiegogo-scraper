@@ -2770,6 +2770,153 @@ def test_selenium_behaviour():
         f"rotation did not relaunch onto the new exit: {launched}")
 
 
+# What each driver raises once the browser itself is gone, by class name and
+# text. Measured 2026-11-27 by killing a local Chromium 1.5 s into page 1:
+# Playwright's came out of the readiness wait, Selenium's out of the read of
+# the current URL. Both escaped the run as a traceback (exit 1).
+_PW_CLOSED = ("TargetClosedError",
+              "Page.wait_for_timeout: Target page, context or browser has "
+              "been closed")
+_SE_CLOSED = ("InvalidSessionIdException", "Message: invalid session id")
+
+
+def _closed(base, kind):
+    name, text = kind
+    return type(name, (base,), {})(text)
+
+
+def _scrape_or_crash(engine, args):
+    try:
+        return engine.scrape(args)
+    except Exception as e:  # noqa: BLE001 — what main() did with it
+        return f"uncaught {type(e).__name__}"
+
+
+@check("Playwright: a browser that closes mid-run is a fetch failure, not a crash")
+def test_playwright_closed_browser():
+    pw = _engine("playwright_scraper")
+    if pw is None:
+        return
+    import time as _time
+
+    class Page:
+        url = URL
+
+        def query_selector_all(self, sel):
+            return []
+
+        def wait_for_timeout(self, ms):
+            raise _closed(pw.PWError, _PW_CLOSED)
+
+        def evaluate(self, *a, **k):
+            raise _closed(pw.PWError, _PW_CLOSED)
+
+    class Session:
+        def __init__(self, *a, **k):
+            self.page = Page()
+
+        def open(self):
+            return self
+
+        def relaunch(self):
+            pass
+
+        def close(self):
+            pass
+
+    # Page 1: the browser closes during the readiness wait.
+    with tempfile.TemporaryDirectory() as d:
+        args = pw.parse_args(["--url", URL, "--pages", "3", "--retries", "2",
+                              "--retry-delay", "0",
+                              "--out", os.path.join(d, "c")])
+        with _patched(pw, sync_playwright=contextlib.nullcontext,
+                      _BrowserSession=Session,
+                      _goto=lambda *a: types.SimpleNamespace(status=200,
+                                                             headers={})), \
+                _patched(_time, sleep=lambda s: None):
+            rc = _scrape_or_crash(pw, args)
+        assert rc == ow.EXIT_FETCH_FAILED, f"page 1: exit {rc!r}, expected 5"
+        assert not os.path.exists(os.path.join(d, "c.json")), "wrote rows"
+
+    # Page 2: page 1's rows are kept and the run is partial.
+    html = _served_search_html()
+    with tempfile.TemporaryDirectory() as d:
+        args = pw.parse_args(["--url", URL, "--pages", "3", "--delay", "0",
+                              "--out", os.path.join(d, "c")])
+        with _patched(pw, sync_playwright=contextlib.nullcontext,
+                      _BrowserSession=Session,
+                      _open_first_page=lambda s, *a: (s.page, html, "content")):
+            rc = _scrape_or_crash(pw, args)
+        assert rc == ow.EXIT_PARTIAL, f"page 2: exit {rc!r}, expected 6"
+        rows = json.load(open(os.path.join(d, "c.json")))
+        meta = json.load(open(os.path.join(d, "c.meta.json")))
+    assert rows and all(r["page"] == 1 for r in rows), "page 1's rows lost"
+    assert meta["status"] == "partial" and meta["pages_failed"] == [2], meta
+
+    gone = getattr(pw, "_browser_gone", None)
+    assert gone is not None, "playwright_scraper has no _browser_gone"
+    from playwright._impl._errors import TargetClosedError
+    assert gone(TargetClosedError()), "the real TargetClosedError is missed"
+    for text in ("Page.content: Unable to retrieve content because the page "
+                 "is navigating and changing the content.",
+                 "Execution context was destroyed, most likely because of a "
+                 "navigation.", "Page.goto: net::ERR_CONNECTION_CLOSED"):
+        assert not gone(pw.PWError(text)), f"a busy page read as closed: {text}"
+
+
+@check("Selenium: a browser that closes mid-run is a fetch failure, not a crash")
+def test_selenium_closed_browser():
+    sel = _engine("selenium_scraper")
+    if sel is None:
+        return
+    import time as _time
+
+    class DeadDriver:
+        """Chrome died under a live chromedriver after the navigation."""
+        def __init__(self):
+            self.gets = 0
+
+        def get(self, url):
+            self.gets += 1
+
+        def _gone(self, *a, **k):
+            raise _closed(sel.WebDriverException, _SE_CLOSED)
+
+        page_source = property(_gone)
+        current_url = property(_gone)
+        execute_script = _gone
+        execute_async_script = _gone
+        set_script_timeout = _gone
+
+        def quit(self):
+            pass
+
+    drivers = []
+
+    def factory(a, p):
+        drivers.append(DeadDriver())
+        return drivers[-1]
+
+    with tempfile.TemporaryDirectory() as d:
+        args = sel.parse_args(["--url", URL, "--pages", "3", "--retries", "2",
+                               "--retry-delay", "0",
+                               "--out", os.path.join(d, "s")])
+        with _patched(sel, _open_driver=factory,
+                      proxy_pool_from_args=lambda a: None), \
+                _patched(_time, sleep=lambda s: None):
+            rc = _scrape_or_crash(sel, args)
+        assert rc == ow.EXIT_FETCH_FAILED, f"exit {rc!r}, expected 5"
+        assert not os.path.exists(os.path.join(d, "s.json")), "wrote rows"
+    assert sum(x.gets for x in drivers) == 1, (
+        "a closed browser was navigated again: %d get()s"
+        % sum(x.gets for x in drivers))
+    gone = getattr(sel, "_browser_gone", None)
+    assert gone is not None, "selenium_scraper has no _browser_gone"
+    from selenium.common.exceptions import InvalidSessionIdException
+    assert gone(InvalidSessionIdException("invalid session id"))
+    assert not gone(sel.WebDriverException("net::ERR_NAME_NOT_RESOLVED"))
+
+
 class _FakePyppeteerPage:
     url = URL
 

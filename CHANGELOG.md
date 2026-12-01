@@ -20,6 +20,20 @@ the release notes rather than left to be discovered from a bill or a diff.
 
 ### Fixed
 
+- **A browser that closes during page 1 no longer crashes the run** in the
+  Playwright and Selenium engines. Once the browser is gone (a Scraping
+  Browser session that closed, a local Chromium that died), Playwright raises
+  `TargetClosedError` and Selenium `InvalidSessionIdException`, and the
+  error escaped the run: reproduced on 2026-11-30 by killing a local Chromium
+  1.5 s into page 1, exit 1 in both engines. Page 1 now ends as a fetch
+  failure with `stop_reason: browser_closed`, and Selenium no longer polls a
+  dead browser until the readiness wait runs out. Pages 2+ are in-page API
+  calls, where the same error already ended the walk as a failed page with
+  the rows gathered so far written (exit 6). A page that is only navigating
+  is still retried.
+
+  > **Behaviour change:** a run whose browser closes before page 1 is read
+  > exits **5** instead of **1**.
 - Tests only: the offline smoke test no longer depends on today's date. The search fixtures were captured on 2026-09-17 and their campaigns ended in October 2026; parsed against the real clock, `days_left` was null on every row, so the "no column is null on every row" check failed on unchanged code. The fixtures are now parsed against their capture time, and the computed `days_left` values are asserted. Scraper behaviour is unchanged.
 
 ## [0.2.0] — 2026-10-15
